@@ -1,12 +1,14 @@
 /**
  * Trinity Persistent Institution
  * Continuous research queue: Archivist promotions -> curriculum -> auto-seeded chambers.
+ * Fix: zod validation on mutation endpoints (zod was listed but unused).
  */
 import express from "express";
 import cors from "cors";
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
+import { z } from "zod";
 
 const PORT = Number(process.env.PORT) || 4201;
 const DATA = path.join(process.cwd(), "data");
@@ -100,6 +102,11 @@ function nextTopicFromQueue(): string {
 
 const institutionState = { daemonRunning: false, ticks: 0, maxTicks: 0, stoppedReason: null as string | null, vetoedTopics: [] as string[] };
 
+// Zod schemas for mutation endpoints
+const VetoSchema = z.object({ topic: z.string().trim().min(1).max(500) });
+const DaemonStartSchema = z.object({ maxTicks: z.number().int().min(1).max(50).optional() });
+const CurriculumSchema = z.object({ bias: z.string().trim().min(1).max(300).optional() });
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -111,11 +118,30 @@ app.get("/api/institution/queue", (_req, res) => {
   res.json({ next: nextTopicFromQueue(), queue: programs.map((p) => ({ id: p.id, title: p.title, ev: p.ev })) });
 });
 
+app.get("/api/curriculum", (_req, res) => {
+  const programs = loadPrograms();
+  const pursue = programs.filter((p) => p.stance === "pursue");
+  const parked = programs.filter((p) => p.stance === "park");
+  res.json({ pursue: pursue.length, parked: parked.length, vetoed: institutionState.vetoedTopics, topEV: pursue.sort((a, b) => b.ev - a.ev).slice(0, 5).map((p) => ({ id: p.id, title: p.title, ev: p.ev })) });
+});
+
 app.post("/api/institution/tick", async (_req, res) => {
   const topic = nextTopicFromQueue();
   const chamber = await runChamber(topic);
   const promoted = promoteFromChamber(chamber);
   res.json({ chamber: { id: chamber.id, topic: chamber.topic, questions: chamber.openQuestions }, promoted: promoted.map((p) => ({ id: p.id, title: p.title, ev: p.ev })), nextQueue: nextTopicFromQueue() });
+});
+
+app.post("/api/institution/batch-tick", async (req, res) => {
+  const n = Math.min(10, Math.max(1, Number(req.body?.n) || 3));
+  const results = [];
+  for (let i = 0; i < n; i++) {
+    const topic = nextTopicFromQueue();
+    const chamber = await runChamber(topic);
+    const promoted = promoteFromChamber(chamber);
+    results.push({ chamber: { id: chamber.id, topic: chamber.topic }, promoted: promoted.length });
+  }
+  res.json({ ticks: results.length, results, nextQueue: nextTopicFromQueue() });
 });
 
 app.post("/api/archivist/scan", (_req, res) => {
@@ -140,8 +166,9 @@ app.get("/api/institution/status", (_req, res) => {
 });
 
 app.post("/api/institution/veto", (req, res) => {
-  const topic = String(req.body?.topic || "").trim();
-  if (!topic) return res.status(400).json({ error: "topic required" });
+  const parsed = VetoSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid body", details: parsed.error.flatten() });
+  const topic = parsed.data.topic;
   institutionState.vetoedTopics.push(topic.toLowerCase());
   for (const p of loadPrograms()) {
     if (p.title.toLowerCase().includes(topic.toLowerCase().slice(0, 30))) {
@@ -153,7 +180,9 @@ app.post("/api/institution/veto", (req, res) => {
 });
 
 app.post("/api/institution/daemon/start", async (req, res) => {
-  const maxTicks = Math.min(50, Number(req.body?.maxTicks) || 5);
+  const parsed = DaemonStartSchema.safeParse(req.body || {});
+  if (!parsed.success) return res.status(400).json({ error: "invalid body", details: parsed.error.flatten() });
+  const maxTicks = parsed.data.maxTicks ?? 5;
   if (institutionState.daemonRunning) return res.status(409).json({ error: "daemon already running" });
   institutionState.daemonRunning = true; institutionState.ticks = 0; institutionState.maxTicks = maxTicks; institutionState.stoppedReason = null;
   res.json({ started: true, maxTicks });
@@ -176,6 +205,16 @@ app.post("/api/institution/daemon/start", async (req, res) => {
 app.post("/api/institution/daemon/stop", (_req, res) => {
   institutionState.daemonRunning = false; institutionState.stoppedReason = "manual stop";
   res.json({ stopped: true, ticks: institutionState.ticks });
+});
+
+app.post("/api/institution/promote-gate", (req, res) => {
+  const parsed = z.object({ title: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "title required" });
+  const title = parsed.data.title.toLowerCase();
+  const vetoHit = institutionState.vetoedTopics.some((v) => title.includes(v));
+  const parkedHit = loadPrograms().some((p) => p.stance === "park" && title.includes(p.title.toLowerCase().slice(0, 30)));
+  const pass = !vetoHit && !parkedHit;
+  res.json({ title: parsed.data.title, pass, vetoHit, parkedHit });
 });
 
 app.listen(PORT, () => console.log(`Trinity Persistent Institution on :${PORT} (mock=${MOCK})`));
